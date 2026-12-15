@@ -1,0 +1,11 @@
+/bin/
+/dist/
+/results/
+binary_snapshot/
+source_snapshot/
+__pycache__/
+*.py[cod]
+*.bin
+*.log
+/.env
+/.env.*

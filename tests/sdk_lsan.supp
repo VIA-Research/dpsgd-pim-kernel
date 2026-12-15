@@ -1,0 +1,3 @@
+# Suppress leak reports from UPMEM SDK profile-property allocations.
+leak:dpu_properties_create
+leak:dpu_properties_add

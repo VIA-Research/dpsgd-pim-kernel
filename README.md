@@ -1,6 +1,6 @@
-# INT32 DP-SGD aggregation on UPMEM
+# DP-SGD aggregation on UPMEM
 
-This benchmark compares fused and unfused INT32 kernels for the aggregation
+This benchmark compares fused and unfused kernels for the aggregation
 stage of differentially private stochastic gradient descent (DP-SGD) on UPMEM.
 Both kernels aggregate clipped gradients, add CPU-generated Gaussian noise, and
 average over the mini-batch. The host verifies both variants element by element
@@ -213,3 +213,9 @@ and build structure and the DPU streaming patterns were adapted from
 [PrIM GEMV and VA](https://github.com/CMU-SAFARI/prim-benchmarks). The original
 copyright notice and MIT terms are in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
 The UPMEM SDK is a separately installed dependency.
+
+## Acknowledgement
+
+This research is funded by the generous support from the following organization:
+
+- Institute of Information & Communications Technology Planning & Evaluation(IITP) grant funded by the Korea government(MSIT) (No.RS-2024-00438851, (SW Starlab) High-performance Privacy-preserving Machine Learning System and System Software) and (No. RS-2024-00457882, National AI Research Lab Project)

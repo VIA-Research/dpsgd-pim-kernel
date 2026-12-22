@@ -22,8 +22,11 @@ def output_hash(values):
     return f"{result:016x}"
 
 
-def run_case(backend, name, args, *, expected=None, error=None):
-    cmd = [str(HOST), "--backend", backend, "--warmup", "0", "--reps", "1", "--cpu-threads", "2", *map(str, args)]
+def run_case(backend, name, args, *, expected=None, error=None, variant=None, warmup=0, reps=1):
+    cmd = [str(HOST), "--backend", backend, "--warmup", str(warmup), "--reps", str(reps),
+           "--cpu-threads", "2", *map(str, args)]
+    if variant:
+        cmd.extend(["--variant", variant])
     proc = subprocess.run(cmd, text=True, capture_output=True, env=ENV, timeout=180)
     record = {"name": name, "command": cmd, "returncode": proc.returncode}
     if error:
@@ -35,7 +38,14 @@ def run_case(backend, name, args, *, expected=None, error=None):
         assert proc.returncode == 0, (name, proc.stdout, proc.stderr)
         assert "PASS:" in proc.stdout, (name, proc.stdout)
         samples = [json.loads(line[7:]) for line in proc.stdout.splitlines() if line.startswith("SAMPLE ")]
-        assert len(samples) == 4 and all(s["correct"] for s in samples)
+        variants = {variant} if variant else {"cpu_1", "cpu_parallel", "unfused", "fused"}
+        assert len(samples) == reps * len(variants) and all(s["correct"] for s in samples)
+        for rep in range(reps):
+            assert {s["variant"] for s in samples if s["rep"] == rep} == variants
+        assert ("SPEEDUP " in proc.stdout) == (variant is None)
+        if variant == "cached":
+            assert all(s["gemv_ms"] == s["elementwise_ms"] == 0 for s in samples)
+            assert "MEAN cached " in proc.stdout and "intermediate checks passed" in proc.stdout
         validation = next(json.loads(line[11:]) for line in proc.stdout.splitlines() if line.startswith("VALIDATION "))
         if expected is not None:
             assert validation["reference_hash"] == output_hash(expected), (name, validation, expected)
@@ -66,6 +76,14 @@ def main():
         (f"{partition_dpus}-DPUs-uneven-odd-partitions", 17003 if backend == "hw" else 71, 513, partition_dpus),
     ]:
         run(name, ["-p", p, "-b", b, "-d", dpus])
+    run("cached-empty-partitions", ["-p", 3, "-b", 1, "-d", partition_dpus], variant="cached")
+    run("cached-partial-block", ["-p", 1031, "-b", 257, "-d", 3, "--clip", 1],
+        variant="cached", warmup=1, reps=2)
+    run("cached-padded-limit", ["-p", 35, "-b", 4095, "-d", 2], variant="cached")
+    run("reject-cached-above-limit", ["-p", 1, "-b", 4097, "-d", 1],
+        variant="cached", error="cached requires padded batch <= 4096")
+    run("reject-unknown-variant", ["-p", 1, "-b", 1, "-d", 1],
+        variant="invalid", error="unknown variant")
     run("zero-norm-and-zero-noise", ["-p", 67, "-b", 7, "-d", 3, "--gradient-max", 0, "--sigma", 0], expected=[0] * 67)
     run("F-zero-Finv-zero", ["-p", 17, "-b", 1, "-d", 3, "--f", 0, "--f-inv", 0, "--gradient-max", 2, "--sigma", 0])
     run("alternate-scales", ["-p", 71, "-b", 19, "-d", 3, "--f", 12, "--f-inv", 12, "--sigma", .1])
@@ -77,6 +95,18 @@ def main():
             gp.write_bytes(array.array("d", g).tobytes())
             rp.write_bytes(array.array("d", r).tobytes())
             return ["--gradients", gp, "--clipping", rp]
+
+        # Each row selects one 256-element coefficient block. With F=8 and
+        # B=4096 the exact output is the signed one-based block number.
+        gradients, expected = [], []
+        for row in range(33):
+            block, sign = row % 16, (-1 if row % 2 else 1)
+            gradients.extend(sign if j // 256 == block else 0 for j in range(4096))
+            expected.append(sign * (block + 1))
+        paths = fixtures(gradients, [(j // 256 + 1) / 16 for j in range(4096)])
+        args = ["-p", 33, "-b", 4096, "-d", 1, "--sigma", 0, *paths]
+        run("streaming-distinct-blocks", args, expected=expected)
+        run("cached-distinct-blocks", args, expected=expected, variant="cached")
 
         paths = fixtures([.5, 0, -.5, 0, 1.5, 0, -1.5, 0, 0, 0], [.5, .5])
         run("both-rescaling-ties-positive-negative", ["-p", 5, "-b", 2, "-d", 3, "--f", 1, "--sigma", 0, *paths], expected=[1, -1, 1, -1, 0])

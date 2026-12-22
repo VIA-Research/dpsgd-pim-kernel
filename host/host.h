@@ -11,7 +11,7 @@ typedef struct {
     unsigned warmup, reps, cpu_threads;
     uint64_t seed;
     double clip, sigma, gradient_max;
-    const char *gradients_path, *clipping_path, *dpu_binary, *backend;
+    const char *gradients_path, *clipping_path, *dpu_binary, *backend, *variant;
 } config_t;
 
 typedef struct {

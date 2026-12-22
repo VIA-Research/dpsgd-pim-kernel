@@ -28,7 +28,7 @@ $(CONFIG): | $(BIN)
 $(BIN)/dpsgd_host: $(wildcard host/*.c) $(HEADERS) $(CONFIG) Makefile | check-sdk
 	$(CC) $(COMMON) $(HOST_FLAGS) -o $@ $(wildcard host/*.c) $(SDK_FLAGS) -lm
 
-$(BIN)/dpsgd_dpu: dpu/task.c $(HEADERS) $(CONFIG) Makefile | check-sdk
+$(BIN)/dpsgd_dpu: dpu/task.c $(wildcard dpu/*.h) $(HEADERS) $(CONFIG) Makefile | check-sdk
 	$(DPU_CC) $(COMMON) $(DPU_FLAGS) -DSTACK_SIZE_DEFAULT=1024 -o $@ $<
 
 $(BIN)/test_fixed: tests/test_fixed.c support/fixed_point.h | $(BIN)

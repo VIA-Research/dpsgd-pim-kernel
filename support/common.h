@@ -18,7 +18,10 @@
 #error "BLOCK_SIZE must be a power of two between 8 and 1024 bytes."
 #endif
 
-enum kernel_id { KERNEL_GEMV = 0, KERNEL_ELEMENTWISE = 1, KERNEL_FUSED = 2 };
+/* The cached path reserves at most 16 KiB for coefficients plus one
+ * private DMA block per tasklet (at most another 16 KiB). */
+#define CACHE_LIMIT 4096u
+enum kernel_id { KERNEL_GEMV = 0, KERNEL_ELEMENTWISE = 1, KERNEL_FUSED = 2, KERNEL_CACHED = 3 };
 
 /* All offsets and transfer lengths are bytes; all rows have an even stride. */
 typedef struct {

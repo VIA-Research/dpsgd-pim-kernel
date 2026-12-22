@@ -1,10 +1,12 @@
 # DP-SGD aggregation on UPMEM
 
-This benchmark compares fused and unfused kernels for the aggregation
-stage of differentially private stochastic gradient descent (DP-SGD) on UPMEM.
-Both kernels aggregate clipped gradients, add CPU-generated Gaussian noise, and
-average over the mini-batch. The host verifies both variants element by element
-against an independent integer CPU reference.
+This benchmark implements the aggregation stage of differentially private
+stochastic gradient descent (DP-SGD) on UPMEM. The default comparison runs
+two CPU baselines and the unfused and fused PIM kernels. An optional cached
+kernel shares clipping coefficients across tasklets. All paths aggregate
+clipped gradients, add CPU-generated Gaussian noise, and average over the
+mini-batch. The host verifies each output against an independent integer
+CPU reference.
 
 ## Build and run
 
@@ -16,6 +18,15 @@ source its `upmem_env.sh` in the terminal where you build and run the code.
 ```bash
 make all
 ./bin/dpsgd_host --backend simulator --dpus 1 --parameters 64 --batch 17 --warmup 0 --reps 1
+```
+
+Use `--variant cached` to run the shared WRAM kernel with CPU verification.
+This mode reports one `cached` sample per repetition and skips comparison
+ratios. The padded batch size must be at most 4,096. The host rejects larger
+requests before allocating DPUs. Omit the option for the default comparison.
+
+```bash
+./bin/dpsgd_host --backend simulator --variant cached --dpus 1 --parameters 64 --batch 257 --warmup 0 --reps 1
 ```
 
 For a hardware run, set `--dpus` to match the devices available to you and
@@ -44,8 +55,8 @@ blocks would require a different WRAM budget at 16 tasklets.
 
 `OMP_WAIT_POLICY=PASSIVE` prevents idle OpenMP workers from spinning while SDK
 host threads perform transfers. `OMP_PROC_BIND=false` leaves thread affinity to
-the OS. The CPU implementation runs with one thread and with the configured
-OpenMP thread count.
+the OS. The default comparison runs the CPU implementation with one thread
+and with the configured OpenMP thread count.
 
 ## Data and exact arithmetic
 
@@ -66,11 +77,11 @@ the timed region. Standard-library Python can create files with
 `array.array('d', values).tofile(...)`; NumPy `astype('<f8').tofile(...)` works too.
 
 Noise is generated on the CPU with Box-Muller, standard deviation `sigma*C`,
-then quantized. It is never scaled by `sigma*C` again on PIM. All four measured
-variants regenerate exactly the same noise from the same seed for controlled
+then quantized. It is never scaled by `sigma*C` again on PIM. All measured
+variants regenerate the same noise from the same seed for controlled
 comparison. The benchmark does not reuse noise for actual training steps.
 
-Both PIM variants compute:
+All PIM variants compute the same fixed-point aggregation.
 
 ```text
 S = 2^F; R = 2^F_inv; q_inv_B = round(R/B)
@@ -95,19 +106,22 @@ configurations are rejected, never wrapped or saturated. Padding/size arithmetic
 is checked before allocation; layouts must fit in 63 MiB per DPU, reserving
 1 MiB for program use, and the actual loaded MRAM heap base is checked too.
 
-## Two PIM implementations
+## PIM implementations
 
-One DPU ELF contains three dispatched kernels, following the PrIM VA dispatch
-pattern. The host selects `DPU_KERNEL` while DPUs are stopped:
+One DPU ELF contains four kernel entry points, following the PrIM VA dispatch
+pattern. The host selects `DPU_KERNEL` while DPUs are stopped.
 
-* **Unfused:** launch GEMV, wait; select and launch elementwise ADD+scaling.
+* **Unfused** runs GEMV followed by elementwise addition and scaling.
   The INT32 `q_s` is written to MRAM by GEMV and read from there by the second
   kernel. It never travels to the CPU between launches. No ELF reload occurs
   at this boundary.
-* **Fused:** one launch computes GEMV, applies exactly the same rescaling, then
-  noise addition/averaging. `s` stays local; only the final result is written.
+* **Fused** runs GEMV, rescaling, noise addition, and averaging in one launch.
+  Each tasklet keeps `s` local and writes only the final result.
+* **Cached** runs the same fused aggregation with a shared, read-only copy of
+  the clipping coefficients in each DPU's WRAM. It uses the same INT32
+  arithmetic, rounding rules, and MRAM layout.
 
-Both paths call one shared, explicitly non-inlined dot-product routine, so the
+The two default PIM paths call one non-inlined dot-product routine, so the
 compiled GEMV loop is identical as well as the source. This controls for
 caller-specific inlining/register allocation when comparing the fusion
 boundary. They use the same scales, row partitioning,
@@ -133,21 +147,29 @@ Each DPU has this MRAM heap layout (all offsets/lengths in bytes):
 `batch_pad = align_up(B, 2)`. Host packing includes actual allocated padding
 between DPU partitions, unlike merely increasing a transfer length. Each DPU
 receives its own rows/noise and the full clipping vector. No cross-DPU reduction
-is required. The fused variant keeps the same layout but does not access q_s.
+is required. The fused and cached kernels leave `q_s` untouched.
 
-**All DPU globals are shared among that DPU's tasklets.** Arguments and the
-kernel selector are read-only during a launch; the barrier is explicitly shared.
-Each tasklet has local accumulator/result variables and independently allocated
-WRAM DMA caches. Only tasklet 0 calls `mem_reset`, before an all-tasklet barrier.
-No shared mutable gradient accumulator exists. Both kernels allocate two
-BLOCK_SIZE caches per tasklet. With 1024-byte blocks and 16 tasklets, these
-buffers occupy 32 KiB of WRAM, in addition to stack and runtime storage.
+### Shared coefficient cache
+
+**All DPU globals are shared among that DPU's tasklets.** On each cached
+launch, tasklet 0 resets the heap and allocates one buffer of
+`batch_pad * 4` bytes. The first barrier publishes its pointer to the other tasklets.
+The [cooperative copy](dpu/cached.h) assigns disjoint DMA blocks to the
+16 tasklets. Each block of `q_r` is read from MRAM once per DPU per launch.
+All tasklets, including those without rows, reach a second barrier before
+any tasklet uses the coefficients. The buffer stays read-only during the
+dot products. Each tasklet has its own gradient buffer and accumulator.
+
+At the default block size, the cached kernel uses up to 16 KiB for the
+coefficient vector and 16 KiB for the 16 private gradient buffers. The
+streaming kernels use two private blocks per tasklet, totaling 32 KiB.
+These figures exclude stack and runtime storage.
 
 ## Correctness and diagnostics
 
 `make unit` runs the rounding tests with GCC and UBSan. `make test-sim` adds
 functional tests with the SDK simulator. `make test` runs the hardware suite,
-including two cases that require 512 DPUs. Every test uses 16 tasklets per DPU.
+including cases that require 512 DPUs. Every test uses 16 tasklets per DPU.
 
 ```bash
 make unit
@@ -166,15 +188,13 @@ OMP_WAIT_POLICY=PASSIVE OMP_PROC_BIND=false ASAN_OPTIONS=detect_leaks=1 \
 
 The independent CPU reference multiplies/accumulates in INT64 and rounds using
 signed division/remainder, separately from the PIM bit-based implementation.
-Every warmup and measured run compares every valid output bit-for-bit against
-this reference, for both CPU baselines and both PIM variants. Thus all four
-outputs are also identical to one another. The host poisons both device output
-and q_s before each PIM trial, then verifies:
+Every warmup and measured run compares each valid output bit-for-bit against
+this reference. The host fills both the device output and `q_s` with a sentinel
+before each PIM trial and checks the following conditions.
 
-* unfused q_s equals the wide CPU intermediate after both kernels complete;
-* fused leaves every byte of the q_s region unchanged;
-* output matches the reference, preventing a previous trial's result from
-  silently satisfying correctness if a kernel fails to write.
+* Unfused `q_s` equals the wide CPU intermediate after both kernels complete.
+* Fused and cached runs leave every byte of the `q_s` region unchanged.
+* The output matches the reference for every valid element.
 
 Sentinel transfers, reference computation, range validation, and checking are
 outside performance timing. q_s is read back only after the entire unfused

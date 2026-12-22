@@ -17,8 +17,8 @@
 #include <string.h>
 #include <unistd.h>
 
-enum variant { CPU_SINGLE, CPU_PARALLEL, PIM_UNFUSED, PIM_FUSED, VARIANTS };
-static const char *names[] = {"cpu_1", "cpu_parallel", "unfused", "fused"};
+enum variant { CPU_SINGLE, CPU_PARALLEL, PIM_UNFUSED, PIM_FUSED, PIM_CACHED, VARIANTS };
+static const char *const names[] = {"cpu_1", "cpu_parallel", "unfused", "fused", "cached"};
 static const int32_t sentinel = INT32_C(0x5a17b00b);
 
 static void usage(const char *program)
@@ -40,9 +40,10 @@ static void usage(const char *program)
            "      --clipping FILE   raw native float64 r[B]; otherwise compute on host\n"
            "      --dpu-binary FILE DPU ELF (default: next to host executable)\n"
            "      --backend NAME    hw (default) or simulator\n"
+           "      --variant cached  run only the shared WRAM kernel (B <= %u)\n"
            "  -h, --help            show help\n"
            "Tasklets are fixed to 16. DMA block size is a Makefile option.\n",
-           program);
+           program, CACHE_LIMIT);
 }
 
 static uint64_t parse_uint(const char *s, uint64_t low, uint64_t high, const char *name)
@@ -73,7 +74,7 @@ static config_t options(int argc, char **argv)
         .cpu_threads = 8, .seed = 1, .clip = 16, .sigma = 1,
         .gradient_max = .25, .backend = "hw"};
     enum { OPT_F = 256, OPT_FINV, OPT_CLIP, OPT_SIGMA, OPT_GMAX, OPT_SEED,
-           OPT_THREADS, OPT_GRADIENTS, OPT_CLIPPING, OPT_BINARY, OPT_BACKEND };
+           OPT_THREADS, OPT_GRADIENTS, OPT_CLIPPING, OPT_BINARY, OPT_BACKEND, OPT_VARIANT };
     static const struct option opts[] = {
         {"parameters", required_argument, 0, 'p'}, {"batch", required_argument, 0, 'b'},
         {"dpus", required_argument, 0, 'd'}, {"warmup", required_argument, 0, 'w'},
@@ -85,6 +86,7 @@ static config_t options(int argc, char **argv)
         {"gradients", required_argument, 0, OPT_GRADIENTS},
         {"clipping", required_argument, 0, OPT_CLIPPING},
         {"dpu-binary", required_argument, 0, OPT_BINARY},
+        {"variant", required_argument, 0, OPT_VARIANT},
         {"backend", required_argument, 0, OPT_BACKEND}, {0, 0, 0, 0}
     };
     int ch;
@@ -106,6 +108,7 @@ static config_t options(int argc, char **argv)
         case OPT_CLIPPING: c.clipping_path = optarg; break;
         case OPT_BINARY: c.dpu_binary = optarg; break;
         case OPT_BACKEND: c.backend = optarg; break;
+        case OPT_VARIANT: c.variant = optarg; break;
         case 'h': usage(argv[0]); exit(0);
         default: usage(argv[0]); exit(1);
         }
@@ -113,6 +116,10 @@ static config_t options(int argc, char **argv)
     if (optind != argc) fail("unexpected positional argument: %s", argv[optind]);
     if (strcmp(c.backend, "hw") && strcmp(c.backend, "simulator"))
         fail("backend must be hw or simulator");
+    if (c.variant && strcmp(c.variant, names[PIM_CACHED]))
+        fail("unknown variant '%s' (expected cached)", c.variant);
+    if (c.variant && ((c.batch + 1u) & ~1u) > CACHE_LIMIT)
+        fail("cached requires padded batch <= %u; omit --variant for streaming", CACHE_LIMIT);
     if (!isfinite(c.clip * c.sigma)) fail("sigma*C must be finite");
     return c;
 }
@@ -174,10 +181,10 @@ static void verify_intermediate(struct dpu_set_t set, const config_t *c, data_t 
 {
     /* AFTER both unfused launches; no intermediate round trip between them. */
     vector_xfer(set, d->intermediate, d->rows_pad, d->args[0].s_offset, DPU_XFER_FROM_DPU);
-    if (v == PIM_FUSED) {
+    if (v != PIM_UNFUSED) {
         for (size_t i = 0; i < d->vector_slots; ++i)
             if (d->intermediate[i] != sentinel)
-                fail("fused kernel wrote to intermediate MRAM at slot %zu", i);
+                fail("%s kernel wrote to intermediate MRAM at slot %zu", names[v], i);
     } else {
         for (uint32_t p = 0; p < c->parameters; ++p)
             if (d->intermediate[row_slot(d, p)] != d->s_reference[p])
@@ -210,7 +217,7 @@ static timing_t run_variant(struct dpu_set_t set, const config_t *c, data_t *d, 
             m.elementwise = launch(set);
             m.execution = m.gemv + m.elementwise;
         } else {
-            m.control = select_kernel(set, KERNEL_FUSED);
+            m.control = select_kernel(set, v == PIM_CACHED ? KERNEL_CACHED : KERNEL_FUSED);
             m.execution = launch(set);
         }
         t = now_ms();
@@ -293,16 +300,23 @@ int main(int argc, char **argv)
     printf("DEVICE {\"allocated_dpus\":%u,\"ranks\":%u,\"heap_base\":%u,\"allocation_load_ms\":%.6f}\n",
            allocated, ranks, heap_base, now_ms() - allocation_start);
 
-    /* Warm the OpenMP worker pool outside samples, like persistent DPU load. */
-    #pragma omp parallel num_threads(c.cpu_threads)
-    {
-        #pragma omp barrier
+    enum variant active[] = {CPU_SINGLE, CPU_PARALLEL, PIM_UNFUSED, PIM_FUSED};
+    unsigned count = sizeof(active) / sizeof(active[0]);
+    if (c.variant) {
+        active[0] = PIM_CACHED;
+        count = 1;
+    } else {
+        /* Warm the OpenMP worker pool outside the CPU benchmark samples. */
+        #pragma omp parallel num_threads(c.cpu_threads)
+        {
+            #pragma omp barrier
+        }
     }
     double sum_exec[VARIANTS] = {0}, sum_total[VARIANTS] = {0};
     for (unsigned iteration = 0; iteration < c.warmup + c.reps; ++iteration) {
-        /* Rotate the four variants to avoid a fixed first/last timing bias. */
-        for (unsigned j = 0; j < VARIANTS; ++j) {
-            enum variant v = (iteration + j) % VARIANTS;
+        /* Rotate the default comparison to avoid a fixed first/last timing bias. */
+        for (unsigned j = 0; j < count; ++j) {
+            enum variant v = active[(iteration + j) % count];
             timing_t m = run_variant(set, &c, &d, v);
             if (iteration >= c.warmup) {
                 print_sample(iteration - c.warmup, v, &m);
@@ -311,15 +325,22 @@ int main(int argc, char **argv)
             }
         }
         if (iteration < c.warmup)
-            printf("Warmup %u/%u: all four outputs and MRAM intermediate checks passed.\n", iteration + 1, c.warmup);
+            printf("Warmup %u/%u: %s and MRAM intermediate checks passed.\n",
+                   iteration + 1, c.warmup, c.variant ? "cached output" : "all four outputs");
     }
-    for (unsigned v = 0; v < VARIANTS; ++v)
+    for (unsigned j = 0; j < count; ++j) {
+        enum variant v = active[j];
         printf("MEAN %s execution_ms=%.6f total_ms=%.6f\n", names[v], sum_exec[v] / c.reps, sum_total[v] / c.reps);
-    printf("SPEEDUP fusion_execution=%.6f fusion_total=%.6f cpu1_over_fused_execution=%.6f cpu_parallel_over_fused_execution=%.6f cpu1_over_fused_total=%.6f cpu_parallel_over_fused_total=%.6f\n",
-           sum_exec[PIM_UNFUSED] / sum_exec[PIM_FUSED], sum_total[PIM_UNFUSED] / sum_total[PIM_FUSED],
-           sum_exec[CPU_SINGLE] / sum_exec[PIM_FUSED], sum_exec[CPU_PARALLEL] / sum_exec[PIM_FUSED],
-           sum_total[CPU_SINGLE] / sum_total[PIM_FUSED], sum_total[CPU_PARALLEL] / sum_total[PIM_FUSED]);
-    puts("PASS: cpu_1 == cpu_parallel == unfused == fused == wide_reference (all valid output elements, every run); intermediate checks passed.");
+    }
+    if (c.variant) {
+        printf("PASS: %s == wide_reference (all valid output elements, every run); intermediate checks passed.\n", c.variant);
+    } else {
+        printf("SPEEDUP fusion_execution=%.6f fusion_total=%.6f cpu1_over_fused_execution=%.6f cpu_parallel_over_fused_execution=%.6f cpu1_over_fused_total=%.6f cpu_parallel_over_fused_total=%.6f\n",
+               sum_exec[PIM_UNFUSED] / sum_exec[PIM_FUSED], sum_total[PIM_UNFUSED] / sum_total[PIM_FUSED],
+               sum_exec[CPU_SINGLE] / sum_exec[PIM_FUSED], sum_exec[CPU_PARALLEL] / sum_exec[PIM_FUSED],
+               sum_total[CPU_SINGLE] / sum_total[PIM_FUSED], sum_total[CPU_PARALLEL] / sum_total[PIM_FUSED]);
+        puts("PASS: cpu_1 == cpu_parallel == unfused == fused == wide_reference (all valid output elements, every run); intermediate checks passed.");
+    }
     DPU_ASSERT(dpu_free(set));
     data_free(&d);
     return 0;

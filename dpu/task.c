@@ -22,9 +22,10 @@ static inline __mram_ptr void *at(uint32_t byte_offset)
     return (__mram_ptr uint8_t *)DPU_MRAM_HEAP_POINTER + byte_offset;
 }
 
-/* Share one compiled dot-product implementation between both variants, not
- * just source text: inlining into different callers changes register pressure
- * and can confound an experiment intended to isolate the fusion boundary. */
+#include "cached.h"
+
+/* Keep the compiled streaming dot product identical in the two default
+ * variants so their comparison isolates the fusion boundary. */
 static __attribute__((noinline)) int32_t dot_row(uint32_t row, int32_t *g_cache, int32_t *r_cache)
 {
     uint32_t row_bytes = DPU_INPUT_ARGUMENTS.batch_pad * sizeof(int32_t);
@@ -57,7 +58,9 @@ static void gemv_kernel(uint32_t tid, int32_t *g_cache, int32_t *r_cache)
     }
 }
 
-static void fused_kernel(uint32_t tid, int32_t *g_cache, int32_t *r_cache)
+/* Specialize the coefficient source once for each fused entry point. */
+static inline __attribute__((always_inline))
+void fused_kernel(uint32_t tid, int32_t *g_cache, int32_t *r_cache, enum kernel_id mode)
 {
     __dma_aligned int32_t noise[2];
     __dma_aligned int32_t result[2];
@@ -66,7 +69,9 @@ static void fused_kernel(uint32_t tid, int32_t *g_cache, int32_t *r_cache)
         mram_read(at(DPU_INPUT_ARGUMENTS.z_offset + row * 4), noise, 8);
         result[1] = 0;
         for (uint32_t j = 0; j < 2 && row + j < DPU_INPUT_ARGUMENTS.rows; ++j) {
-            int32_t s = dot_row(row + j, g_cache, r_cache);
+            int32_t s = mode == KERNEL_CACHED
+                      ? cached_dot_row(row + j, g_cache, r_cache)
+                      : dot_row(row + j, g_cache, r_cache);
             result[j] = finish_i32(s, noise[j], DPU_INPUT_ARGUMENTS.reciprocal,
                                    DPU_INPUT_ARGUMENTS.reciprocal_bits);
         }
@@ -107,16 +112,27 @@ static void elementwise_kernel(uint32_t tid, int32_t *s_cache, int32_t *z_cache)
 int main(void)
 {
     uint32_t tid = me();
-    if (tid == 0)
+    const uint32_t kernel = DPU_KERNEL;
+    if (kernel == KERNEL_CACHED && DPU_INPUT_ARGUMENTS.batch_pad > CACHE_LIMIT)
+        return 1;
+    if (tid == 0) {
         mem_reset();
+        if (kernel == KERNEL_CACHED)
+            shared_r = mem_alloc(DPU_INPUT_ARGUMENTS.batch_pad * sizeof(int32_t));
+    }
     barrier_wait(&heap_ready);
-    /* Local pointers, separately allocated buffers in the shared WRAM heap. */
+    if (kernel == KERNEL_CACHED) {
+        fill_shared_r(tid);
+        fused_kernel(tid, mem_alloc(BLOCK_SIZE), shared_r, KERNEL_CACHED);
+        return 0;
+    }
+    /* Streaming paths use two private blocks per tasklet. */
     int32_t *cache_a = mem_alloc(BLOCK_SIZE);
     int32_t *cache_b = mem_alloc(BLOCK_SIZE);
-    switch (DPU_KERNEL) {
+    switch (kernel) {
     case KERNEL_GEMV: gemv_kernel(tid, cache_a, cache_b); break;
     case KERNEL_ELEMENTWISE: elementwise_kernel(tid, cache_a, cache_b); break;
-    case KERNEL_FUSED: fused_kernel(tid, cache_a, cache_b); break;
+    case KERNEL_FUSED: fused_kernel(tid, cache_a, cache_b, KERNEL_FUSED); break;
     default: return 1;
     }
     return 0;

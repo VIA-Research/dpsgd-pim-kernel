@@ -241,11 +241,15 @@ void data_validate(const config_t *c, data_t *d)
 {
     double t = now_ms();
     uint64_t hash = UINT64_C(14695981039346656037);
+    /* Inspect only real columns and rows. Padding is already zero. */
+    int32_t g_min = INT32_MAX, g_max = INT32_MIN;
     for (uint32_t p = 0; p < c->parameters; ++p) {
         size_t slot = row_slot(d, p);
         const int32_t *row = d->q_g + slot * d->batch_pad;
         int64_t acc = 0, abs_sum = 0;
         for (uint32_t b = 0; b < c->batch; ++b) {
+            if (row[b] < g_min) g_min = row[b];
+            if (row[b] > g_max) g_max = row[b];
             int64_t product = (int64_t)row[b] * d->q_r[b];
             if (product < INT32_MIN || product > INT32_MAX)
                 fail("INT32 GEMV product overflow at p=%u b=%u", p, b);
@@ -270,6 +274,14 @@ void data_validate(const config_t *c, data_t *d)
         hash ^= (uint32_t)d->reference[p];
         hash *= UINT64_C(1099511628211);
     }
+    d->g_min = g_min;
+    d->g_max = g_max;
+    if (c->variant == PIM_MUL8 &&
+        (g_min < INT8_MIN || g_max > INT8_MAX || d->r_min < 0 || d->r_max > UINT8_MAX))
+        fail("mul8 requires q_G in [-128,127] and q_r in [0,255], got "
+             "q_G=[%" PRId32 ",%" PRId32 "] q_r=[%" PRId32 ",%" PRId32 "]. "
+             "Use --variant cached for full INT32 multiplication.",
+             g_min, g_max, d->r_min, d->r_max);
     d->reference_hash = hash;
     d->validation_ms = now_ms() - t;
 }

@@ -37,10 +37,18 @@ $(BIN)/test_fixed: tests/test_fixed.c support/fixed_point.h | $(BIN)
 unit: $(BIN)/test_fixed
 	./$(BIN)/test_fixed
 
-test: all unit
+$(BIN)/mul8_dpu: tests/mul8_dpu.c dpu/mul8.h $(CONFIG) Makefile | check-sdk
+	$(DPU_CC) $(COMMON) -I dpu $(DPU_FLAGS) -DSTACK_SIZE_DEFAULT=1024 -o $@ $<
+
+$(BIN)/mul8_host: tests/mul8_host.c Makefile | $(BIN) check-sdk
+	$(CC) $(HOST_FLAGS) -o $@ $< $(SDK_FLAGS)
+
+test: all unit $(BIN)/mul8_host $(BIN)/mul8_dpu
+	$(BIN)/mul8_host hw $(BIN)/mul8_dpu
 	python3 tests/test_hardware.py
 
-test-sim: all unit
+test-sim: all unit $(BIN)/mul8_host $(BIN)/mul8_dpu
+	$(BIN)/mul8_host simulator $(BIN)/mul8_dpu
 	python3 tests/test_hardware.py --backend simulator
 
 sanitize: | $(BIN) check-sdk

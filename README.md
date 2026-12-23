@@ -2,8 +2,8 @@
 
 This benchmark implements the aggregation stage of differentially private
 stochastic gradient descent (DP-SGD) on UPMEM. The default comparison runs
-two CPU baselines and the unfused and fused PIM kernels. An optional cached
-kernel shares clipping coefficients across tasklets. All paths aggregate
+two CPU baselines and the unfused and fused PIM kernels. Two optional kernels
+share clipping coefficients across tasklets. All paths aggregate
 clipped gradients, add CPU-generated Gaussian noise, and average over the
 mini-batch. The host verifies each output against an independent integer
 CPU reference.
@@ -20,13 +20,15 @@ make all
 ./bin/dpsgd_host --backend simulator --dpus 1 --parameters 64 --batch 17 --warmup 0 --reps 1
 ```
 
-Use `--variant cached` to run the shared WRAM kernel with CPU verification.
-This mode reports one `cached` sample per repetition and skips comparison
-ratios. The padded batch size must be at most 4,096. The host rejects larger
-requests before allocating DPUs. Omit the option for the default comparison.
+Use `--variant cached` or `--variant mul8` to run one shared WRAM kernel with
+CPU verification. Both require a padded batch size of at most 4,096.
+The host checks the [operand ranges for mul8](#exact-byte-multiplication)
+before allocating DPUs. Each run reports one sample per repetition and skips
+comparison ratios. Omit the option for the default comparison.
 
 ```bash
 ./bin/dpsgd_host --backend simulator --variant cached --dpus 1 --parameters 64 --batch 257 --warmup 0 --reps 1
+./bin/dpsgd_host --backend simulator --variant mul8 --dpus 1 --parameters 64 --batch 257 --clip 0.1 --warmup 0 --reps 1
 ```
 
 For a hardware run, set `--dpus` to match the devices available to you and
@@ -108,7 +110,7 @@ is checked before allocation; layouts must fit in 63 MiB per DPU, reserving
 
 ## PIM implementations
 
-One DPU ELF contains four kernel entry points, following the PrIM VA dispatch
+One DPU ELF contains five kernel entry points, following the PrIM VA dispatch
 pattern. The host selects `DPU_KERNEL` while DPUs are stopped.
 
 * **Unfused** runs GEMV followed by elementwise addition and scaling.
@@ -120,6 +122,30 @@ pattern. The host selects `DPU_KERNEL` while DPUs are stopped.
 * **Cached** runs the same fused aggregation with a shared, read-only copy of
   the clipping coefficients in each DPU's WRAM. It uses the same INT32
   arithmetic, rounding rules, and MRAM layout.
+* **Mul8** uses the same shared cache and a single DPU byte multiply for
+  each eligible gradient and clipping coefficient pair.
+
+### Exact byte multiplication
+
+The host checks the quantized values of all real rows and columns during
+validation. The `VALIDATION` record includes the minimum and maximum of
+each operand. For `--variant mul8`, every value must satisfy both bounds.
+
+| Operand | Inclusive range | DPU interpretation |
+|---|---|---|
+| Gradient `q_G` | −128 to 127 | Signed low byte |
+| Clipping coefficient `q_r` | 0 to 255 | Unsigned low byte |
+
+Within these bounds, [`mul_sl_ul`](dpu/mul8.h) computes the full product in
+one instruction. The kernel keeps INT32 storage, transfers, accumulation,
+noise addition and reciprocal multiplication. Both rounding steps and all
+overflow checks remain unchanged.
+
+At F=8, a clipping coefficient of 1 quantizes to 256. In this case the host
+rejects `mul8` and reports the observed ranges. Use `--variant cached` to
+keep the same inputs and scale with full INT32 multiplication.
+
+### Row assignment and memory layout
 
 The two default PIM paths call one non-inlined dot-product routine, so the
 compiled GEMV loop is identical as well as the source. This controls for
@@ -147,12 +173,12 @@ Each DPU has this MRAM heap layout (all offsets/lengths in bytes):
 `batch_pad = align_up(B, 2)`. Host packing includes actual allocated padding
 between DPU partitions, unlike merely increasing a transfer length. Each DPU
 receives its own rows/noise and the full clipping vector. No cross-DPU reduction
-is required. The fused and cached kernels leave `q_s` untouched.
+is required. The fused, cached and mul8 kernels leave `q_s` untouched.
 
 ### Shared coefficient cache
 
-**All DPU globals are shared among that DPU's tasklets.** On each cached
-launch, tasklet 0 resets the heap and allocates one buffer of
+**All DPU globals are shared among that DPU's tasklets.** On each `cached`
+or `mul8` launch, tasklet 0 resets the heap and allocates one buffer of
 `batch_pad * 4` bytes. The first barrier publishes its pointer to the other tasklets.
 The [cooperative copy](dpu/cached.h) assigns disjoint DMA blocks to the
 16 tasklets. Each block of `q_r` is read from MRAM once per DPU per launch.
@@ -160,7 +186,7 @@ All tasklets, including those without rows, reach a second barrier before
 any tasklet uses the coefficients. The buffer stays read-only during the
 dot products. Each tasklet has its own gradient buffer and accumulator.
 
-At the default block size, the cached kernel uses up to 16 KiB for the
+At the default block size, either cached path uses up to 16 KiB for the
 coefficient vector and 16 KiB for the 16 private gradient buffers. The
 streaming kernels use two private blocks per tasklet, totaling 32 KiB.
 These figures exclude stack and runtime storage.
@@ -169,7 +195,10 @@ These figures exclude stack and runtime storage.
 
 `make unit` runs the rounding tests with GCC and UBSan. `make test-sim` adds
 functional tests with the SDK simulator. `make test` runs the hardware suite,
-including cases that require 512 DPUs. Every test uses 16 tasklets per DPU.
+including cases that require 512 DPUs. Both suites compare all 65,536
+signed-byte × unsigned-byte products from a dedicated DPU test against CPU
+multiplication. They also check range rejection and rounding in the full
+aggregation kernel. Every DPU runs 16 tasklets.
 
 ```bash
 make unit
@@ -193,7 +222,7 @@ this reference. The host fills both the device output and `q_s` with a sentinel
 before each PIM trial and checks the following conditions.
 
 * Unfused `q_s` equals the wide CPU intermediate after both kernels complete.
-* Fused and cached runs leave every byte of the `q_s` region unchanged.
+* Fused, cached and mul8 runs leave every byte of the `q_s` region unchanged.
 * The output matches the reference for every valid element.
 
 Sentinel transfers, reference computation, range validation, and checking are

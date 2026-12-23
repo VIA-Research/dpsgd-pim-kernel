@@ -6,12 +6,18 @@
 #include <stdint.h>
 #include "common.h"
 
+enum variant {
+    DEFAULT_COMPARISON, CPU_SINGLE, CPU_PARALLEL, PIM_UNFUSED, PIM_FUSED,
+    PIM_CACHED, PIM_MUL8, VARIANTS
+};
+
 typedef struct {
     uint32_t parameters, batch, dpus, frac_bits, reciprocal_bits;
     unsigned warmup, reps, cpu_threads;
     uint64_t seed;
     double clip, sigma, gradient_max;
-    const char *gradients_path, *clipping_path, *dpu_binary, *backend, *variant;
+    const char *gradients_path, *clipping_path, *dpu_binary, *backend;
+    enum variant variant;
 } config_t;
 
 typedef struct {
@@ -22,7 +28,7 @@ typedef struct {
     size_t vector_slots, gradient_slots;
     int32_t reciprocal;
     int64_t max_abs_sum, max_abs_noisy, max_abs_product;
-    int32_t r_min, r_max;
+    int32_t g_min, g_max, r_min, r_max;
     uint32_t zero_factors, nonzero_outputs;
     uint64_t reference_hash;
     double creation_ms, validation_ms;

@@ -17,8 +17,14 @@
 #include <string.h>
 #include <unistd.h>
 
-enum variant { CPU_SINGLE, CPU_PARALLEL, PIM_UNFUSED, PIM_FUSED, PIM_CACHED, VARIANTS };
-static const char *const names[] = {"cpu_1", "cpu_parallel", "unfused", "fused", "cached"};
+static const char *const names[VARIANTS] = {
+    [CPU_SINGLE] = "cpu_1", [CPU_PARALLEL] = "cpu_parallel",
+    [PIM_UNFUSED] = "unfused", [PIM_FUSED] = "fused",
+    [PIM_CACHED] = "cached", [PIM_MUL8] = "mul8"
+};
+static const enum kernel_id fused_kernels[VARIANTS] = {
+    [PIM_FUSED] = KERNEL_FUSED, [PIM_CACHED] = KERNEL_CACHED, [PIM_MUL8] = KERNEL_MUL8
+};
 static const int32_t sentinel = INT32_C(0x5a17b00b);
 
 static void usage(const char *program)
@@ -40,7 +46,8 @@ static void usage(const char *program)
            "      --clipping FILE   raw native float64 r[B]; otherwise compute on host\n"
            "      --dpu-binary FILE DPU ELF (default: next to host executable)\n"
            "      --backend NAME    hw (default) or simulator\n"
-           "      --variant cached  run only the shared WRAM kernel (B <= %u)\n"
+           "      --variant NAME    run only cached or mul8 (padded B <= %u)\n"
+           "                        mul8 requires q_G in [-128,127] and q_r in [0,255]\n"
            "  -h, --help            show help\n"
            "Tasklets are fixed to 16. DMA block size is a Makefile option.\n",
            program, CACHE_LIMIT);
@@ -108,7 +115,11 @@ static config_t options(int argc, char **argv)
         case OPT_CLIPPING: c.clipping_path = optarg; break;
         case OPT_BINARY: c.dpu_binary = optarg; break;
         case OPT_BACKEND: c.backend = optarg; break;
-        case OPT_VARIANT: c.variant = optarg; break;
+        case OPT_VARIANT:
+            if (!strcmp(optarg, names[PIM_CACHED])) c.variant = PIM_CACHED;
+            else if (!strcmp(optarg, names[PIM_MUL8])) c.variant = PIM_MUL8;
+            else fail("unknown variant '%s' (expected cached or mul8)", optarg);
+            break;
         case 'h': usage(argv[0]); exit(0);
         default: usage(argv[0]); exit(1);
         }
@@ -116,10 +127,9 @@ static config_t options(int argc, char **argv)
     if (optind != argc) fail("unexpected positional argument: %s", argv[optind]);
     if (strcmp(c.backend, "hw") && strcmp(c.backend, "simulator"))
         fail("backend must be hw or simulator");
-    if (c.variant && strcmp(c.variant, names[PIM_CACHED]))
-        fail("unknown variant '%s' (expected cached)", c.variant);
-    if (c.variant && ((c.batch + 1u) & ~1u) > CACHE_LIMIT)
-        fail("cached requires padded batch <= %u; omit --variant for streaming", CACHE_LIMIT);
+    if (c.variant != DEFAULT_COMPARISON && ((c.batch + 1u) & ~1u) > CACHE_LIMIT)
+        fail("%s requires padded batch <= %u. Omit --variant for streaming.",
+             names[c.variant], CACHE_LIMIT);
     if (!isfinite(c.clip * c.sigma)) fail("sigma*C must be finite");
     return c;
 }
@@ -217,7 +227,7 @@ static timing_t run_variant(struct dpu_set_t set, const config_t *c, data_t *d, 
             m.elementwise = launch(set);
             m.execution = m.gemv + m.elementwise;
         } else {
-            m.control = select_kernel(set, v == PIM_CACHED ? KERNEL_CACHED : KERNEL_FUSED);
+            m.control = select_kernel(set, fused_kernels[v]);
             m.execution = launch(set);
         }
         t = now_ms();
@@ -275,10 +285,11 @@ int main(int argc, char **argv)
            d.mram_bytes, (uint64_t)c.parameters * 8,
            c.gradients_path ? "true" : "false", c.clipping_path ? "true" : "false");
     printf("VALIDATION {\"max_abs_sum\":%" PRId64 ",\"max_abs_noisy\":%" PRId64 ","
-           "\"max_abs_reciprocal_product\":%" PRId64 ",\"q_r_min\":%" PRId32 ","
+           "\"max_abs_reciprocal_product\":%" PRId64 ",\"q_g_min\":%" PRId32 ","
+           "\"q_g_max\":%" PRId32 ",\"q_r_min\":%" PRId32 ","
            "\"q_r_max\":%" PRId32 ",\"zero_clipping_factors\":%u,\"nonzero_outputs\":%u,"
            "\"reference_hash\":\"%016" PRIx64 "\",\"creation_ms\":%.6f,\"validation_ms\":%.6f}\n",
-           d.max_abs_sum, d.max_abs_noisy, d.max_abs_product, d.r_min, d.r_max,
+           d.max_abs_sum, d.max_abs_noisy, d.max_abs_product, d.g_min, d.g_max, d.r_min, d.r_max,
            d.zero_factors, d.nonzero_outputs, d.reference_hash, d.creation_ms, d.validation_ms);
 
     struct dpu_set_t set;
@@ -302,8 +313,8 @@ int main(int argc, char **argv)
 
     enum variant active[] = {CPU_SINGLE, CPU_PARALLEL, PIM_UNFUSED, PIM_FUSED};
     unsigned count = sizeof(active) / sizeof(active[0]);
-    if (c.variant) {
-        active[0] = PIM_CACHED;
+    if (c.variant != DEFAULT_COMPARISON) {
+        active[0] = c.variant;
         count = 1;
     } else {
         /* Warm the OpenMP worker pool outside the CPU benchmark samples. */
@@ -326,14 +337,16 @@ int main(int argc, char **argv)
         }
         if (iteration < c.warmup)
             printf("Warmup %u/%u: %s and MRAM intermediate checks passed.\n",
-                   iteration + 1, c.warmup, c.variant ? "cached output" : "all four outputs");
+                   iteration + 1, c.warmup,
+                   c.variant == DEFAULT_COMPARISON ? "all four outputs" : names[c.variant]);
     }
     for (unsigned j = 0; j < count; ++j) {
         enum variant v = active[j];
         printf("MEAN %s execution_ms=%.6f total_ms=%.6f\n", names[v], sum_exec[v] / c.reps, sum_total[v] / c.reps);
     }
-    if (c.variant) {
-        printf("PASS: %s == wide_reference (all valid output elements, every run); intermediate checks passed.\n", c.variant);
+    if (c.variant != DEFAULT_COMPARISON) {
+        printf("PASS: %s == wide_reference (all valid output elements, every run); intermediate checks passed.\n",
+               names[c.variant]);
     } else {
         printf("SPEEDUP fusion_execution=%.6f fusion_total=%.6f cpu1_over_fused_execution=%.6f cpu_parallel_over_fused_execution=%.6f cpu1_over_fused_total=%.6f cpu_parallel_over_fused_total=%.6f\n",
                sum_exec[PIM_UNFUSED] / sum_exec[PIM_FUSED], sum_total[PIM_UNFUSED] / sum_total[PIM_FUSED],

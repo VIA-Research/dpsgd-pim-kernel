@@ -32,7 +32,7 @@ def run_case(backend, name, args, *, expected=None, error=None, variant=None, wa
     if error:
         assert proc.returncode != 0, (name, "configuration should have been rejected")
         assert error in proc.stderr, (name, proc.stderr)
-        assert "DEVICE " not in proc.stdout, (name, "overflow must be rejected before DPU allocation/launch")
+        assert "DEVICE " not in proc.stdout, (name, "invalid input must be rejected before DPU launch")
         record["rejection"] = proc.stderr.strip()
     else:
         assert proc.returncode == 0, (name, proc.stdout, proc.stderr)
@@ -43,10 +43,13 @@ def run_case(backend, name, args, *, expected=None, error=None, variant=None, wa
         for rep in range(reps):
             assert {s["variant"] for s in samples if s["rep"] == rep} == variants
         assert ("SPEEDUP " in proc.stdout) == (variant is None)
-        if variant == "cached":
+        if variant:
             assert all(s["gemv_ms"] == s["elementwise_ms"] == 0 for s in samples)
-            assert "MEAN cached " in proc.stdout and "intermediate checks passed" in proc.stdout
+            assert f"MEAN {variant} " in proc.stdout and "intermediate checks passed" in proc.stdout
         validation = next(json.loads(line[11:]) for line in proc.stdout.splitlines() if line.startswith("VALIDATION "))
+        if variant == "mul8":
+            assert -128 <= validation["q_g_min"] <= validation["q_g_max"] <= 127
+            assert 0 <= validation["q_r_min"] <= validation["q_r_max"] <= 255
         if expected is not None:
             assert validation["reference_hash"] == output_hash(expected), (name, validation, expected)
         record["validation"] = validation
@@ -82,6 +85,13 @@ def main():
     run("cached-padded-limit", ["-p", 35, "-b", 4095, "-d", 2], variant="cached")
     run("reject-cached-above-limit", ["-p", 1, "-b", 4097, "-d", 1],
         variant="cached", error="cached requires padded batch <= 4096")
+    run("mul8-empty-partitions", ["-p", 3, "-b", 1, "-d", partition_dpus, "--f", 7],
+        variant="mul8")
+    run("mul8-partial-block", ["-p", 1031, "-b", 257, "-d", 3, "--clip", 1],
+        variant="mul8", warmup=1, reps=2)
+    run("mul8-cache-limit", ["-p", 35, "-b", 4096, "-d", 2, "--f", 7], variant="mul8")
+    run("reject-mul8-above-limit", ["-p", 1, "-b", 4097, "-d", 1],
+        variant="mul8", error="mul8 requires padded batch <= 4096")
     run("reject-unknown-variant", ["-p", 1, "-b", 1, "-d", 1],
         variant="invalid", error="unknown variant")
     run("zero-norm-and-zero-noise", ["-p", 67, "-b", 7, "-d", 3, "--gradient-max", 0, "--sigma", 0], expected=[0] * 67)
@@ -107,6 +117,27 @@ def main():
         args = ["-p", 33, "-b", 4096, "-d", 1, "--sigma", 0, *paths]
         run("streaming-distinct-blocks", args, expected=expected)
         run("cached-distinct-blocks", args, expected=expected, variant="cached")
+
+        # F=8. A coefficient of 255/256 exercises the unsigned high bit.
+        # The first row rounds -127.5 to -128 before division by two.
+        paths = fixtures([-.5, 0, 127/256, 0, 1/256, 0, -1/256, 0, 0, -.5], [255/256, 0])
+        args = ["-p", 5, "-b", 2, "-d", 2, "--sigma", 0, *paths]
+        for variant in ("cached", "mul8"):
+            run(f"{variant}-byte-boundaries", args, variant=variant, expected=[-64, 64, 1, -1, 0])
+
+        # Only the last real value in the last partition is out of range.
+        # Check the rounded operands even when the product would be zero.
+        for name, value, bounds in [("low", -128.5/256, "[-129,0]"), ("high", 127.5/256, "[0,128]")]:
+            paths = fixtures([0] * 8 + [value], [.5, .5, 0])
+            run(f"reject-mul8-gradient-{name}", ["-p", 3, "-b", 3, "-d", 2, *paths],
+                variant="mul8", error=f"q_G={bounds} q_r=[0,128]")
+        paths = fixtures([0] * 8 + [.375], [.5, .5, 1])
+        args = ["-p", 3, "-b", 3, "-d", 2, "--sigma", 0, *paths]
+        run("reject-mul8-coefficient-256", args, variant="mul8", error="q_r=[128,256]")
+        run("cached-coefficient-256", args, variant="cached", expected=[0, 0, 32])
+        paths = fixtures([3/256], [255/256])
+        run("reject-mul8-reciprocal-overflow", ["-p", 1, "-b", 1, "-d", 1, "--sigma", 0,
+            "--f-inv", 30, *paths], variant="mul8", error="reciprocal multiplication overflow")
 
         paths = fixtures([.5, 0, -.5, 0, 1.5, 0, -1.5, 0, 0, 0], [.5, .5])
         run("both-rescaling-ties-positive-negative", ["-p", 5, "-b", 2, "-d", 3, "--f", 1, "--sigma", 0, *paths], expected=[1, -1, 1, -1, 0])

@@ -69,9 +69,9 @@ void fused_kernel(uint32_t tid, int32_t *g_cache, int32_t *r_cache, enum kernel_
         mram_read(at(DPU_INPUT_ARGUMENTS.z_offset + row * 4), noise, 8);
         result[1] = 0;
         for (uint32_t j = 0; j < 2 && row + j < DPU_INPUT_ARGUMENTS.rows; ++j) {
-            int32_t s = mode == KERNEL_CACHED
-                      ? cached_dot_row(row + j, g_cache, r_cache)
-                      : dot_row(row + j, g_cache, r_cache);
+            int32_t s = mode == KERNEL_FUSED
+                      ? dot_row(row + j, g_cache, r_cache)
+                      : cached_dot_row(row + j, g_cache, r_cache, mode);
             result[j] = finish_i32(s, noise[j], DPU_INPUT_ARGUMENTS.reciprocal,
                                    DPU_INPUT_ARGUMENTS.reciprocal_bits);
         }
@@ -113,17 +113,22 @@ int main(void)
 {
     uint32_t tid = me();
     const uint32_t kernel = DPU_KERNEL;
-    if (kernel == KERNEL_CACHED && DPU_INPUT_ARGUMENTS.batch_pad > CACHE_LIMIT)
+    const int use_cache = kernel == KERNEL_CACHED || kernel == KERNEL_MUL8;
+    if (use_cache && DPU_INPUT_ARGUMENTS.batch_pad > CACHE_LIMIT)
         return 1;
     if (tid == 0) {
         mem_reset();
-        if (kernel == KERNEL_CACHED)
+        if (use_cache)
             shared_r = mem_alloc(DPU_INPUT_ARGUMENTS.batch_pad * sizeof(int32_t));
     }
     barrier_wait(&heap_ready);
-    if (kernel == KERNEL_CACHED) {
+    if (use_cache) {
         fill_shared_r(tid);
-        fused_kernel(tid, mem_alloc(BLOCK_SIZE), shared_r, KERNEL_CACHED);
+        int32_t *g_cache = mem_alloc(BLOCK_SIZE);
+        if (kernel == KERNEL_MUL8)
+            fused_kernel(tid, g_cache, shared_r, KERNEL_MUL8);
+        else
+            fused_kernel(tid, g_cache, shared_r, KERNEL_CACHED);
         return 0;
     }
     /* Streaming paths use two private blocks per tasklet. */

@@ -106,6 +106,16 @@ def main():
             rp.write_bytes(array.array("d", r).tobytes())
             return ["--gradients", gp, "--clipping", rp]
 
+        # Exercise the eight-column loop and the 256-column DMA boundary.
+        # Odd batches add one zero column, leaving tails of 0, 2, 4 or 6.
+        # At F=7 the first and last real columns contribute 48 and 96.
+        for batch in (7, 8, 9, 255, 256, 257, 259, 261):
+            row = [.75] + [0] * (batch - 2) + [.75]
+            paths = fixtures(row + [-g for g in row], [.5] * (batch - 1) + [1])
+            expected = (144 + batch // 2) // batch
+            run(f"mul8-unroll-B{batch}", ["-p", 2, "-b", batch, "-d", 1,
+                "--f", 7, "--sigma", 0, *paths], variant="mul8", expected=[expected, -expected])
+
         # Each row selects one 256-element coefficient block. With F=8 and
         # B=4096 the exact output is the signed one-based block number.
         gradients, expected = [], []

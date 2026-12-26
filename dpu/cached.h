@@ -35,8 +35,18 @@ int32_t cached_dot_row(uint32_t row, int32_t *g_cache, const int32_t *coefficien
             length = BLOCK_SIZE;
         mram_read(at(row * row_bytes + pos), g_cache, length);
         const int32_t *r = coefficients + pos / sizeof(int32_t);
-        for (uint32_t j = 0; j < length / sizeof(int32_t); ++j)
-            acc += mode == KERNEL_MUL8 ? mul8(g_cache[j], r[j]) : g_cache[j] * r[j];
+        const uint32_t count = length / sizeof(int32_t);
+        if (mode == KERNEL_MUL8) {
+            /* Eight INT32 elements need 32 bytes. Clang handles any tail. */
+#if BLOCK_SIZE >= 32
+            #pragma clang loop unroll_count(8)
+#endif
+            for (uint32_t j = 0; j < count; ++j)
+                acc += mul8(g_cache[j], r[j]);
+        } else {
+            for (uint32_t j = 0; j < count; ++j)
+                acc += g_cache[j] * r[j];
+        }
     }
     return round_shift_i32(acc, DPU_INPUT_ARGUMENTS.frac_bits);
 }

@@ -141,6 +141,16 @@ one instruction. The kernel keeps INT32 storage, transfers, accumulation,
 noise addition and reciprocal multiplication. Both rounding steps and all
 overflow checks remain unchanged.
 
+The [`mul8` dot product](dpu/cached.h) processes eight columns per loop
+iteration within each DMA block. Clang generates a separate loop for any
+remaining columns. Blocks of 8 or 16 bytes hold fewer than eight INT32
+elements, so those builds keep the scalar loop. Each tasklet rounds the
+dot product only after accumulating the entire row.
+
+The `--variant mul8` example above uses B=257. At the default block size,
+the first DMA reads 256 columns. The second reads the last real column and
+one zero column for alignment. Both fit in the remainder loop.
+
 At F=8, a clipping coefficient of 1 quantizes to 256. In this case the host
 rejects `mul8` and reports the observed ranges. Use `--variant cached` to
 keep the same inputs and scale with full INT32 multiplication.
